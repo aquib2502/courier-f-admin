@@ -273,10 +273,21 @@ export default function Shipments() {
 
       // Client-side filter by courier, search
       if (filters.courier) all = all.filter((sh) => sh.courier === filters.courier);
-      if (filters.search)  all = all.filter((sh) =>
-        sh.awb?.toLowerCase().includes(filters.search.toLowerCase()) ||
-        sh.referenceNumber?.toLowerCase().includes(filters.search.toLowerCase())
-      );
+      if (filters.search) {
+        const query = filters.search.trim().toLowerCase();
+        all = all.filter((sh) =>
+          sh.awb?.toLowerCase().includes(query) ||
+          sh.referenceNumber?.toLowerCase().includes(query) ||
+          sh.pickupAddress?.name?.toLowerCase().includes(query) ||
+          sh.deliveryAddress?.name?.toLowerCase().includes(query) ||
+          sh.pickupAddress?.city?.toLowerCase().includes(query) ||
+          sh.deliveryAddress?.city?.toLowerCase().includes(query) ||
+          sh.pickupAddress?.state?.toLowerCase().includes(query) ||
+          sh.deliveryAddress?.state?.toLowerCase().includes(query) ||
+          sh.pickupAddress?.pincode?.toLowerCase().includes(query) ||
+          sh.deliveryAddress?.pincode?.toLowerCase().includes(query)
+        );
+      }
       if (filters.partnerId) all = all.filter((sh) => sh._partnerId === filters.partnerId);
 
       // Sort newest first
