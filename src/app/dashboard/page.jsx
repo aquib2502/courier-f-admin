@@ -2,6 +2,7 @@
 
 import React, { Suspense } from 'react';
 import DashboardContent from '@/components/Dashboard/Dashboard';
+import '@/lib/adminAuth';
 
 export default function page() {
   return (

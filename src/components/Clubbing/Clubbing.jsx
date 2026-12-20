@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { motion } from "framer-motion";
 import {
   Users,
@@ -43,6 +43,29 @@ const Clubbing = () => {
   const [endDate, setEndDate] = useState("");
   const [editingDisputeOrder, setEditingDisputeOrder] = useState(null);
 
+  const [page, setPage] = useState(1);
+  const clubbingsPerPage = 20;
+  const [summary, setSummary] = useState({ clubbings: 0, orders: 0, users: 0, value: 0 });
+  const [exporting, setExporting] = useState(false);
+  const requestRef = useRef(0);
+
+  const buildFilterParams = () => {
+    const params = new URLSearchParams();
+
+    if (dateFilter && dateFilter !== "all" && dateFilter !== "custom") {
+      params.append("date", dateFilter);
+    } else if (dateFilter === "custom") {
+      if (startDate) params.append("startDate", startDate);
+      if (endDate) params.append("endDate", endDate);
+    }
+
+    if (searchTerm && searchTerm.trim()) {
+      params.append("search", searchTerm.trim());
+    }
+
+    return params;
+  };
+
   const fetchClubbings = async (isInitial = false) => {
     try {
       if (isInitial) {
@@ -50,24 +73,22 @@ const Clubbing = () => {
       } else {
         setIsFetching(true);
       }
-      const params = new URLSearchParams();
-
-      if (dateFilter && dateFilter !== "all" && dateFilter !== "custom") {
-        params.append("date", dateFilter);
-      } else if (dateFilter === "custom") {
-        if (startDate) params.append("startDate", startDate);
-        if (endDate) params.append("endDate", endDate);
-      }
-
-      if (searchTerm && searchTerm.trim()) {
-        params.append("search", searchTerm.trim());
-      }
+      const requestId = ++requestRef.current;
+      const params = buildFilterParams();
+      params.append("page", page);
+      params.append("limit", clubbingsPerPage);
 
       const response = await axios.get(
         `${process.env.NEXT_PUBLIC_API_URL}/api/admin/clubbing?${params.toString()}`
       );
+      // Ignore a slow response that a newer request has replaced
+      if (requestId !== requestRef.current) return;
       if (response.status === 200) {
         setClubbings(response?.data?.data || []);
+        if (response.data.summary) setSummary(response.data.summary);
+
+        const lastPage = Math.max(Math.ceil((response.data.totalCount || 0) / clubbingsPerPage), 1);
+        if (page > lastPage) setPage(lastPage);
       }
     } catch (error) {
       console.error("Failed to fetch clubbings:", error);
@@ -88,6 +109,10 @@ const Clubbing = () => {
       }, 350);
       return () => clearTimeout(handler);
     }
+  }, [dateFilter, startDate, endDate, searchTerm, page]);
+
+  useEffect(() => {
+    setPage(1);
   }, [dateFilter, startDate, endDate, searchTerm]);
 
   const toggleExpanded = (clubbingId) => {
@@ -274,15 +299,33 @@ const handleBulkPrint = (clubbing) => {
   // Clubbings returned directly from backend query
   const filteredClubbings = clubbings;
 
-  const handleExportExcel = () => {
-    if (!filteredClubbings || filteredClubbings.length === 0) {
+  const totalClubPages = Math.max(Math.ceil(summary.clubbings / clubbingsPerPage), 1);
+
+  const handleExportExcel = async () => {
+    if (exporting) return;
+    setExporting(true);
+    let allClubbings;
+    try {
+      const response = await axios.get(
+        `${process.env.NEXT_PUBLIC_API_URL}/api/admin/clubbing?${buildFilterParams().toString()}`
+      );
+      allClubbings = response?.data?.data || [];
+    } catch (error) {
+      console.error("Export failed:", error);
+      toast.error("Failed to load clubbings for export");
+      return;
+    } finally {
+      setExporting(false);
+    }
+
+    if (allClubbings.length === 0) {
       toast.warning("No clubbing data available to export.");
       return;
     }
 
     const exportRows = [];
 
-    filteredClubbings.forEach((clubbing) => {
+    allClubbings.forEach((clubbing) => {
       const rawClubName = clubbing.clubName || "N/A";
       const userNamesStr = clubbing.usernames || (clubbing.userIds || []).map(u => u.fullname).filter(Boolean).join(", ");
       const clubNameWithUser = userNamesStr ? `${rawClubName} (${userNamesStr})` : rawClubName;
@@ -416,7 +459,7 @@ const handleBulkPrint = (clubbing) => {
             className="bg-slate-800 text-white px-4 py-2 rounded-xl hover:bg-slate-700 transition-colors flex items-center space-x-2 cursor-pointer shadow-sm active:scale-95"
           >
             <Download size={16} />
-            <span>Export</span>
+            <span>{exporting ? "Exporting..." : "Export"}</span>
           </button>
         </div>
       </div>
@@ -424,24 +467,24 @@ const handleBulkPrint = (clubbing) => {
       {/* Summary Cards */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
         <div className="bg-white p-4 rounded-xl shadow-lg">
-          <div className="text-2xl font-bold text-slate-800">{filteredClubbings.length}</div>
+          <div className="text-2xl font-bold text-slate-800">{summary.clubbings}</div>
           <div className="text-sm text-slate-600">Total Clubbings</div>
         </div>
         <div className="bg-white p-4 rounded-xl shadow-lg">
           <div className="text-2xl font-bold text-blue-600">
-            {filteredClubbings.reduce((sum, c) => sum + c.clubbedOrders.length, 0)}
+            {summary.orders}
           </div>
           <div className="text-sm text-slate-600">Total Orders</div>
         </div>
         <div className="bg-white p-4 rounded-xl shadow-lg">
           <div className="text-2xl font-bold text-green-600">
-            {filteredClubbings.reduce((sum, c) => sum + c.userIds.length, 0)}
+            {summary.users}
           </div>
           <div className="text-sm text-slate-600">Unique Users</div>
         </div>
         <div className="bg-white p-4 rounded-xl shadow-lg">
           <div className="text-2xl font-bold text-purple-600">
-            ${filteredClubbings.reduce((sum, c) => sum + calculateTotalValue(c), 0).toLocaleString()}
+            ${summary.value.toLocaleString()}
           </div>
           <div className="text-sm text-slate-600">Total Value</div>
         </div>
@@ -830,6 +873,30 @@ const handleBulkPrint = (clubbing) => {
           );
         })}
       </div>
+
+      {totalClubPages > 1 && (
+        <div className="flex items-center justify-center space-x-3">
+          <button
+            onClick={() => setPage(Math.max(1, page - 1))}
+            disabled={page === 1}
+            aria-label="Previous page"
+            className="p-2 bg-white rounded-lg shadow hover:bg-slate-100 disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            <ChevronLeft size={16} />
+          </button>
+          <span className="text-sm text-slate-600">
+            Page {page} of {totalClubPages} ({summary.clubbings} clubbings)
+          </span>
+          <button
+            onClick={() => setPage(Math.min(totalClubPages, page + 1))}
+            disabled={page === totalClubPages}
+            aria-label="Next page"
+            className="p-2 bg-white rounded-lg shadow hover:bg-slate-100 disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            <ChevronRight size={16} />
+          </button>
+        </div>
+      )}
 
       {/* Tracking Modal */}
       {trackingModalOpen && (

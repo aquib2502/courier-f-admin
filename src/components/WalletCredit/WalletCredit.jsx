@@ -18,6 +18,7 @@ import {
   ShoppingBag
 } from 'lucide-react';
 import axios from 'axios';
+import { authHeaders } from '@/lib/adminAuth';
 
 const WalletCredit = () => {
   const [users, setUsers] = useState([]);
@@ -109,7 +110,8 @@ const WalletCredit = () => {
     const response = await fetch(apiUrl, {
       method,
       headers: {
-        'Content-Type': 'application/json'
+        'Content-Type': 'application/json',
+        ...authHeaders()
       },
       body: JSON.stringify({
         userId: selectedUser._id,

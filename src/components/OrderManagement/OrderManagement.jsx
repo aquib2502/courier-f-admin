@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import ScanAndClub from './ScanAndClub';
 import { motion } from 'framer-motion';
 import { 
@@ -62,6 +62,14 @@ const OrderManagement = () => {
   // Pagination state
   const [currentPage, setCurrentPage] = useState(1);
   const [rowsPerPage, setRowsPerPage] = useState(50);
+  const [totalCount, setTotalCount] = useState(0);
+  const [statusCounts, setStatusCounts] = useState({});
+  // Every order seen so far, so a selection survives moving between pages
+  const knownOrdersRef = useRef(new Map());
+  const requestRef = useRef(0);
+  const [scanOrders, setScanOrders] = useState([]);
+  const [preparingScan, setPreparingScan] = useState(false);
+  const [exporting, setExporting] = useState(false);
   
   // Clubbing functionality state
   const [selectedOrders, setSelectedOrders] = useState([]);
@@ -97,8 +105,35 @@ const OrderManagement = () => {
       } else {
         setIsFetching(true);
       }
+      const requestId = ++requestRef.current;
+      const params = buildFilterParams();
+      params.append('page', currentPage);
+      params.append('limit', rowsPerPage);
+
+      const response = await axios.get(`${process.env.NEXT_PUBLIC_API_URL}/api/orders/total?${params.toString()}`);
+      // Ignore a slow response that a newer request has replaced
+      if (requestId !== requestRef.current) return;
+      if (response.status === 200) {
+        const data = response?.data?.data || [];
+        data.forEach((order) => knownOrdersRef.current.set(order._id, order));
+        setOrders(data);
+        setTotalCount(response.data.totalCount || 0);
+        setStatusCounts(response.data.statusCounts || {});
+
+        const lastPage = Math.max(Math.ceil((response.data.totalCount || 0) / rowsPerPage), 1);
+        if (currentPage > lastPage) setCurrentPage(lastPage);
+      }
+    } catch (error) {
+      console.error('Failed to fetch orders:', error);
+    } finally {
+      setLoading(false);
+      setIsFetching(false);
+    }
+  };
+
+  const buildFilterParams = () => {
       const params = new URLSearchParams();
-      
+
       if (dateFilter && dateFilter !== 'all' && dateFilter !== 'custom') {
         params.append('date', dateFilter);
       } else if (dateFilter === 'custom') {
@@ -118,15 +153,25 @@ const OrderManagement = () => {
         params.append('search', searchTerm.trim());
       }
 
-      const response = await axios.get(`${process.env.NEXT_PUBLIC_API_URL}/api/orders/total?${params.toString()}`);
-      if (response.status === 200) {
-        setOrders(response?.data?.data || []);
-      }
+      return params;
+  };
+
+  // All orders matching the current filters (export and scanning need the full list)
+  const fetchAllOrders = async () => {
+    const response = await axios.get(`${process.env.NEXT_PUBLIC_API_URL}/api/orders/total?${buildFilterParams().toString()}`);
+    return response?.data?.data || [];
+  };
+
+  const openScanAndClub = async () => {
+    setPreparingScan(true);
+    try {
+      setScanOrders(await fetchAllOrders());
+      setShowScanAndClub(true);
     } catch (error) {
-      console.error('Failed to fetch orders:', error);
+      console.error('Failed to load orders for scanning:', error);
+      toast.error('Failed to load orders for scanning');
     } finally {
-      setLoading(false);
-      setIsFetching(false);
+      setPreparingScan(false);
     }
   };
 
@@ -134,7 +179,7 @@ const OrderManagement = () => {
     fetchOrders(true);
   }, []);
 
-  // Debounce search and filter changes
+  // Debounce search, filter and page changes
   useEffect(() => {
     if (!loading) {
       const handler = setTimeout(() => {
@@ -142,7 +187,7 @@ const OrderManagement = () => {
       }, 350);
       return () => clearTimeout(handler);
     }
-  }, [dateFilter, startDate, endDate, filterStatus, filterPaymentStatus, searchTerm]);
+  }, [dateFilter, startDate, endDate, filterStatus, filterPaymentStatus, searchTerm, currentPage, rowsPerPage]);
 
   const handleStatusChangeClick = (orderId, status) => {
     setPendingOrderId(orderId);
@@ -221,7 +266,7 @@ const OrderManagement = () => {
 
     setClubbingLoading(true);
     try {
-      const selectedOrdersData = orders.filter(order => selectedOrders.includes(order._id));
+      const selectedOrdersData = selectedOrders.map(id => knownOrdersRef.current.get(id)).filter(Boolean);
       const userIds = [...new Set(selectedOrdersData.map(order => order.user?._id || order.user).filter(Boolean))];
 
       if (userIds.length === 0) {
@@ -257,15 +302,19 @@ const OrderManagement = () => {
   const filteredOrders = orders;
 
   // Pagination calculations
-  const totalPages = Math.ceil(filteredOrders.length / rowsPerPage);
+  const totalPages = Math.ceil(totalCount / rowsPerPage);
   const startIndex = (currentPage - 1) * rowsPerPage;
   const endIndex = startIndex + rowsPerPage;
-  const paginatedOrders = filteredOrders.slice(startIndex, endIndex);
+  const paginatedOrders = filteredOrders; // the server already returns one page
+  const countFor = (status) =>
+    Object.entries(statusCounts).reduce(
+      (sum, [key, count]) => (key.toLowerCase() === status ? sum + count : sum), 0
+    );
 
   // Reset to page 1 when filters change
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchTerm, filterStatus, filterPaymentStatus, rowsPerPage]);
+  }, [searchTerm, filterStatus, filterPaymentStatus, rowsPerPage, dateFilter, startDate, endDate]);
 
   // Pagination handlers
   const goToFirstPage = () => setCurrentPage(1);
@@ -625,13 +674,26 @@ const OrderManagement = () => {
     );
   }
 
-  const handleExportExcel = () => {
-    if (!filteredOrders || filteredOrders.length === 0) {
+  const handleExportExcel = async () => {
+    if (exporting) return;
+    setExporting(true);
+    let allOrders;
+    try {
+      allOrders = await fetchAllOrders();
+    } catch (error) {
+      console.error('Export failed:', error);
+      toast.error('Failed to load orders for export');
+      return;
+    } finally {
+      setExporting(false);
+    }
+
+    if (allOrders.length === 0) {
       toast.warning("No orders available to export.");
       return;
     }
 
-    const exportRows = filteredOrders.map((order) => {
+    const exportRows = allOrders.map((order) => {
       const productNames = (order.productItems || [])
         .map((item) => `${item.productName} (x${item.productQuantity})`)
         .join(", ");
@@ -711,11 +773,12 @@ const OrderManagement = () => {
           )}
           {/* New Scan & Club Button */}
           <button 
-            onClick={() => setShowScanAndClub(true)}
+            onClick={openScanAndClub}
+            disabled={preparingScan}
             className="bg-green-600 text-white px-3 sm:px-4 py-2 rounded-lg sm:rounded-xl hover:bg-green-700 transition-colors flex items-center space-x-1 sm:space-x-2 text-sm sm:text-base"
           >
             <ScanLine size={isMobile ? 14 : 16} />
-            <span className="hidden sm:inline">Scan & Club</span>
+            <span className="hidden sm:inline">{preparingScan ? 'Loading...' : 'Scan & Club'}</span>
             <span className="sm:hidden">Scan</span>
           </button>
           <button 
@@ -723,7 +786,7 @@ const OrderManagement = () => {
             className="bg-slate-800 text-white px-3 sm:px-4 py-2 rounded-lg sm:rounded-xl hover:bg-slate-700 transition-colors flex items-center space-x-1 sm:space-x-2 text-sm sm:text-base cursor-pointer active:scale-95"
           >
             <Download size={isMobile ? 14 : 16} />
-            <span className="hidden sm:inline">Export</span>
+            <span className="hidden sm:inline">{exporting ? 'Exporting...' : 'Export'}</span>
           </button>
         </div>
       </div>
@@ -731,30 +794,30 @@ const OrderManagement = () => {
       {/* Summary Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-4">
         <div className="bg-white p-3 sm:p-4 rounded-xl shadow-lg">
-          <div className="text-lg sm:text-2xl font-bold text-slate-800">{orders.length}</div>
+          <div className="text-lg sm:text-2xl font-bold text-slate-800">{totalCount}</div>
           <div className="text-xs sm:text-sm text-slate-600">Total</div>
         </div>  
         <div className="bg-white p-3 sm:p-4 rounded-xl shadow-lg">
           <div className="text-lg sm:text-2xl font-bold text-yellow-600">
-            {orders.filter(o => o.orderStatus?.toLowerCase() === 'ready').length}
+            {countFor('ready')}
           </div>
           <div className="text-xs sm:text-sm text-slate-600">Ready</div>
         </div>
         <div className="bg-white p-3 sm:p-4 rounded-xl shadow-lg">
           <div className="text-lg sm:text-2xl font-bold text-blue-600">
-            {orders.filter(o => o.orderStatus?.toLowerCase() === 'shipped').length}
+            {countFor('shipped')}
           </div>
           <div className="text-xs sm:text-sm text-slate-600">Shipped</div>
         </div>
         <div className="bg-white p-3 sm:p-4 rounded-xl shadow-lg">
           <div className="text-lg sm:text-2xl font-bold text-green-600">
-            {orders.filter(o => o.orderStatus?.toLowerCase() === 'delivered').length}
+            {countFor('delivered')}
           </div>
           <div className="text-xs sm:text-sm text-slate-600">Delivered</div>
         </div>
         <div className="bg-white p-3 sm:p-4 rounded-xl shadow-lg">
           <div className="text-lg sm:text-2xl font-bold text-purple-600">
-            {orders.filter(o => o.orderStatus?.toLowerCase() === 'manifested').length}
+            {countFor('manifested')}
           </div>
           <div className="text-xs sm:text-sm text-slate-600">Manifested</div>
         </div>
@@ -808,7 +871,7 @@ const OrderManagement = () => {
                 <option value={1000}>1000</option>
               </select>
               <span className="text-sm text-slate-600">
-                Showing {startIndex + 1}-{Math.min(endIndex, filteredOrders.length)} of {filteredOrders.length}
+                Showing {startIndex + 1}-{Math.min(endIndex, totalCount)} of {totalCount}
               </span>
             </div>
           </div>
@@ -1285,7 +1348,7 @@ const OrderManagement = () => {
                 </p>
                 <div className="max-h-32 overflow-y-auto bg-slate-50 rounded-lg p-3">
                   {selectedOrders.map(orderId => {
-                    const order = orders.find(o => o._id === orderId);
+                    const order = knownOrdersRef.current.get(orderId);
                     return (
                       <div key={orderId} className="text-sm font-medium mb-1 text-slate-700 flex items-center gap-2">
                         <span>{order?.invoiceNo} - {order?.firstName} {order?.lastName}</span>
@@ -1354,7 +1417,7 @@ const OrderManagement = () => {
       <ScanAndClub
         isOpen={showScanAndClub}
         onClose={() => setShowScanAndClub(false)}
-        orders={orders}
+        orders={scanOrders}
         onClubSuccess={() => {
           fetchOrders(); // Refresh orders list
           setShowScanAndClub(false);

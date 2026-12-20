@@ -1,5 +1,6 @@
 "use client"
 import { useState, useEffect, useCallback, useRef } from "react";
+import { authHeaders, handleExpiredSession } from "@/lib/adminAuth";
 
 // ─────────────────────────────────────────────────────────────
 // Config
@@ -8,9 +9,10 @@ const BASE = process.env.NEXT_PUBLIC_API_URL;
 
 const api = async (path, options = {}) => {
   const res = await fetch(`${BASE}${path}`, {
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...authHeaders() },
     ...options,
   });
+  if (res.status === 401) handleExpiredSession();
   const data = await res.json();
   if (!res.ok) throw new Error(data.message || "Request failed");
   return data;

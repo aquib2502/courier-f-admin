@@ -34,13 +34,10 @@ const Dashboard = () => {
   const fetchOrdersData = async () => {
   try {
     setLoading(true);
-    const response = await axios.get(`${process.env.NEXT_PUBLIC_API_URL}/api/orders/total`);
+    const response = await axios.get(`${process.env.NEXT_PUBLIC_API_URL}/api/orders/stats`);
 
-    if (response.status === 200 && response.data?.data) {
-      const orders = response.data.data; // <-- Array of orders
-
-      // Total orders count
-      const totalOrders = orders.length;
+    if (response.status === 200 && response.data?.statusCounts) {
+      const totalOrders = response.data.total;
 
       // Create counts for each status
       const statuses = [
@@ -55,7 +52,7 @@ const Dashboard = () => {
       ];
 
       const statusCounts = statuses.reduce((acc, status) => {
-        acc[status] = orders.filter(order => order.orderStatus === status).length;
+        acc[status] = response.data.statusCounts[status] || 0;
         return acc;
       }, {});
 

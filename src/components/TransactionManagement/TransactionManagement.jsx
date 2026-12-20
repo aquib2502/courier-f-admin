@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Search, Download, FileText, DollarSign, Clock, CheckCircle, XCircle, ChevronDown, ChevronUp } from 'lucide-react';
 import axios from 'axios';
 import jsPDF from 'jspdf';
@@ -6,28 +6,34 @@ import autoTable from 'jspdf-autotable';
 import { motion } from 'framer-motion';
 
 const TransactionManagement = () => {
-  const [transactions, setTransactions] = useState([]);
-  const [filteredTransactions, setFilteredTransactions] = useState([]); 
+  const PAGE_SIZE = 50;
+  const [userRows, setUserRows] = useState([]); // [{ user, count }]
+  const [summary, setSummary] = useState({ total: 0, pending: 0, completed: 0, refunded: 0, revenue: 0 });
+  const [userPages, setUserPages] = useState({}); // userId -> { page, items, loading }
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [notification, setNotification] = useState(null);
   const [userDropdowns, setUserDropdowns] = useState({});
+  const requestRef = useRef(0);
+  const statusRef = useRef(statusFilter);
+  statusRef.current = statusFilter;
+
+  const API = `${process.env.NEXT_PUBLIC_API_URL}/api/admin`;
 
   useEffect(() => {
-    fetchTransactions();
-  }, []);
+    const handler = setTimeout(fetchSummary, loading ? 0 : 350);
+    return () => clearTimeout(handler);
+  }, [searchTerm, statusFilter]);
 
-  useEffect(() => {
-    filterTransactions();
-  }, [transactions, searchTerm, statusFilter]);
-
-  const fetchTransactions = async () => {
+  const fetchSummary = async () => {
+    const requestId = ++requestRef.current;
     try {
-      setLoading(true);
-      const response = await axios.get(`${process.env.NEXT_PUBLIC_API_URL}/api/admin/getAllTransactions`);
-      if (response.data.success) {
-        setTransactions(response.data.data || []);
+      const params = new URLSearchParams({ search: searchTerm.trim(), status: statusFilter });
+      const response = await axios.get(`${API}/transactions/summary?${params}`);
+      if (requestId === requestRef.current && response.data.success) {
+        setSummary(response.data.summary);
+        setUserRows(response.data.users);
       }
     } catch (error) {
       showNotification('Failed to fetch transactions', 'error');
@@ -36,27 +42,55 @@ const TransactionManagement = () => {
     }
   };
 
-  const filterTransactions = () => {
-    let filtered = [...(transactions || [])];
-
-    if (searchTerm) {
-      filtered = filtered.filter(txn =>
-        txn.user?.fullname?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        txn.user?.email?.toLowerCase().includes(searchTerm.toLowerCase())
-      );
-    }
-
-    if (statusFilter !== 'all') {
-      filtered = filtered.filter(txn => txn.status === statusFilter);
-    }
-
-    setFilteredTransactions(filtered);
+  // All of one user's (or everyone's) transactions under the status filter, for PDF export
+  const fetchForExport = async (userId) => {
+    const params = new URLSearchParams({ status: statusFilter });
+    if (userId) params.set('userId', userId);
+    const response = await axios.get(`${API}/getAllTransactions?${params}`);
+    return response.data.data || [];
   };
 
-  const groupByUser = () => {
+  const loadUserPage = async (userId, page) => {
+    const status = statusFilter;
+    setUserPages(prev => ({ ...prev, [userId]: { ...prev[userId], page, loading: true } }));
+    try {
+      const params = new URLSearchParams({ userId, status, page, limit: PAGE_SIZE });
+      const response = await axios.get(`${API}/getAllTransactions?${params}`);
+      if (status !== statusRef.current) return;
+      setUserPages(prev => ({ ...prev, [userId]: { page, items: response.data.data || [] } }));
+    } catch (error) {
+      setUserPages(prev => ({ ...prev, [userId]: { ...prev[userId], loading: false } }));
+      showNotification('Failed to fetch transactions', 'error');
+    }
+  };
+
+  // A new status filter makes the loaded pages stale
+  const changeStatus = (status) => {
+    setStatusFilter(status);
+    setUserPages({});
+    setUserDropdowns({});
+  };
+
+  const toggleUser = (userId) => {
+    const open = !userDropdowns[userId];
+    setUserDropdowns(prev => ({ ...prev, [userId]: open }));
+    if (open && !userPages[userId]) loadUserPage(userId, 1);
+  };
+
+  const exportUser = async (user) => {
+    try {
+      exportToPDF(await fetchForExport(user._id), `Transactions_${user.fullname}`);
+    } catch (error) {
+      showNotification('Failed to export PDF', 'error');
+    }
+  };
+
+  const groupByUser = (list) => {
     const grouped = {};
-    filteredTransactions.forEach(txn => {
-      const userId = txn.user?._id || 'unknown';
+    const shown = new Set(userRows.map(row => row.user._id));
+    list.forEach(txn => {
+      const userId = txn.user?._id;
+      if (!shown.has(userId)) return; // respects the search box
       if (!grouped[userId]) {
         grouped[userId] = {
           user: txn.user,
@@ -228,13 +262,13 @@ const exportToPDF = (transactionsToExport, title = "Order Booking Transactions")
 };
 
 
-const exportAllToPDF = () => {
+const exportAllToPDF = async () => {
   try {
     const doc = new jsPDF("p", "pt", "a4");
     const pageWidth = doc.internal.pageSize.getWidth();
     const pageHeight = doc.internal.pageSize.getHeight();
 
-    const grouped = groupByUser();
+    const grouped = groupByUser(await fetchForExport());
 
     // --- Header ---
     doc.setFont("helvetica", "bold");
@@ -423,21 +457,6 @@ const exportAllToPDF = () => {
 
 
 
-  const getSummary = () => {
-    const txnList = transactions || [];
-    const total = txnList.length;
-    const pending = txnList.filter(t => t.status === 'PENDING').length;
-    const completed = txnList.filter(t => t.status === 'COMPLETED').length;
-    const refunded = txnList.filter(t => t.status === 'REFUNDED').length;
-    const revenue = txnList
-      .filter(t => t.status === 'COMPLETED')
-      .reduce((sum, t) => sum + (t.amount || 0), 0);
-
-    return { total, pending, completed, refunded, revenue };
-  };
-
-  const summary = getSummary();
-
   const formatDate = (date) => {
     return new Date(date).toLocaleString('en-IN', {
       day: '2-digit',
@@ -467,8 +486,6 @@ const exportAllToPDF = () => {
       </div>
     );
   }
-
-  const groupedTransactions = groupByUser();
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-50 to-blue-50 p-3 sm:p-4 md:p-6 lg:p-8">
@@ -603,7 +620,7 @@ const exportAllToPDF = () => {
 
             <select
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
+              onChange={(e) => changeStatus(e.target.value)}
               className="px-3 sm:px-4 py-2.5 sm:py-3 text-sm sm:text-base border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent bg-white transition-all"
             >
               <option value="all">All Status</option>
@@ -625,34 +642,36 @@ const exportAllToPDF = () => {
 
         {/* Transactions grouped by user */}
         <div className="space-y-3 sm:space-y-4">
-          {Object.values(groupedTransactions).map((userGroup, index) => {
+          {userRows.map((userGroup, index) => {
             const userId = userGroup.user._id;
             const isOpen = userDropdowns[userId] || false;
+            const current = userPages[userId] || { page: 1 };
+            const totalPages = Math.max(Math.ceil(userGroup.count / PAGE_SIZE), 1);
 
             return (
               <motion.div 
                 key={userId}
                 initial={{ opacity: 0, y: 20 }}
                 animate={{ opacity: 1, y: 0 }}
-                transition={{ delay: 0.6 + index * 0.05 }}
+                transition={{ delay: 0.1 + index * 0.02 }}
                 className="bg-white rounded-xl shadow-lg overflow-hidden border border-gray-100 hover:shadow-xl transition-shadow"
               >
                 <button
-                  onClick={() => setUserDropdowns(prev => ({ ...prev, [userId]: !isOpen }))}
+                  onClick={() => toggleUser(userId)}
                   className="w-full text-left px-4 sm:px-6 py-4 sm:py-5 flex justify-between items-center hover:bg-gray-50 transition-colors"
                 >
                   <div className="flex-1 min-w-0">
                     <p className="font-semibold text-gray-900 text-sm sm:text-base truncate">{userGroup.user.fullname}</p>
                     <p className="text-xs sm:text-sm text-gray-500 mt-0.5 truncate">{userGroup.user.email}</p>
                     <p className="text-xs text-gray-400 mt-1">
-                      {userGroup.transactions.length} {userGroup.transactions.length === 1 ? 'transaction' : 'transactions'}
+                      {userGroup.count} {userGroup.count === 1 ? 'transaction' : 'transactions'}
                     </p>
                   </div>
                   <div className="ml-4 flex items-center gap-2 sm:gap-3">
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
-                        exportToPDF(userGroup.transactions, `Transactions_${userGroup.user.fullname}`);
+                        exportUser(userGroup.user);
                       }}
                       className="p-2 sm:p-2.5 bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition-colors shadow-sm"
                     >
@@ -670,7 +689,10 @@ const exportAllToPDF = () => {
                     className="border-t border-gray-100"
                   >
                     <div className="divide-y divide-gray-100">
-                      {userGroup.transactions.map(txn => {
+                      {current.loading && (
+                        <p className="px-4 sm:px-6 py-4 text-sm text-gray-500">Loading...</p>
+                      )}
+                      {(current.items || []).map(txn => {
                         const breakdown = calculateBreakdown(txn.amount, txn.type || 'wallet-topup');
                         return (
                           <div key={txn._id} className="px-4 sm:px-6 py-4 hover:bg-gray-50 transition-colors">
@@ -714,6 +736,25 @@ const exportAllToPDF = () => {
                         );
                       })}
                     </div>
+                    {totalPages > 1 && (
+                      <div className="flex items-center justify-center gap-3 py-3 border-t border-gray-100 text-sm text-gray-600">
+                        <button
+                          onClick={() => loadUserPage(userId, current.page - 1)}
+                          disabled={current.page === 1 || current.loading}
+                          className="px-3 py-1 rounded-lg border border-gray-200 disabled:opacity-50"
+                        >
+                          Previous
+                        </button>
+                        <span>Page {current.page} of {totalPages}</span>
+                        <button
+                          onClick={() => loadUserPage(userId, current.page + 1)}
+                          disabled={current.page === totalPages || current.loading}
+                          className="px-3 py-1 rounded-lg border border-gray-200 disabled:opacity-50"
+                        >
+                          Next
+                        </button>
+                      </div>
+                    )}
                   </motion.div>
                 )}
               </motion.div>
@@ -721,7 +762,7 @@ const exportAllToPDF = () => {
           })}
         </div>
 
-        {filteredTransactions.length === 0 && (
+        {userRows.length === 0 && (
           <motion.div 
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
